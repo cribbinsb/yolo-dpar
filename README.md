@@ -19,6 +19,7 @@ Built on top of [Ultralytics](https://github.com/ultralytics/ultralytics) with a
 - [How it works](#how-it-works)
 - [Quickstart (demo app)](#quickstart-demo-app)
 - [Training (local, standalone)](#training-local-standalone)
+- [Quantization-aware training (QAT)](#quantization-aware-training-qat)
 - [Related repositories](#related-repositories)
 - [License](#license)
 
@@ -258,7 +259,7 @@ Notes:
 
 Training is driven by a single YAML file:
 - `dataset`: Ultralytics dataset config (train/val paths, `names`, optional `kpt_shape`, …)
-- `from_scratch` / `fine_tune` / `transfer` / `resume`: training parameter blocks
+- `from_scratch` / `fine_tune` / `transfer` / `resume` / `qat`: training parameter blocks
 
 See `data/train_example.yaml` for a ready-to-edit template.
 
@@ -281,12 +282,68 @@ python train.py --config data/train_example.yaml --mode resume
 python train.py --config data/train_example.yaml --mode from_scratch --dry-run
 ```
 
+### Quantization-aware training (QAT)
+
+`train.py` also supports a `qat` mode for INT8 deployment. QAT starts from an existing FP32/FP16 checkpoint, inserts NVIDIA Model Optimizer Q/DQ wrappers through the Ubon Ultralytics fork, calibrates on real images, then fine-tunes the fake-quantized model for a short run.
+
+Requirements:
+- Use the Ubon Ultralytics `ubon26` branch with QAT support.
+- Install NVIDIA Model Optimizer (`pip install nvidia-modelopt`) if it is not already available. The fork loads it lazily on first QAT use.
+- Use Python >= 3.10 and PyTorch >= 2.6, as required by Model Optimizer.
+
+Add a `qat:` section to your training config:
+
+```yaml
+qat:
+  # Required: QAT fine-tunes an existing trained checkpoint.
+  weights: models/yolo26l-e2e-v10r-080426.pt
+
+  # QAT defaults are conservative: epochs=5, lr0=1e-4, int8=true,
+  # amp=false, cos_lr=true, qat_freeze_bn=true, val_at_start=true.
+  epochs: 5
+  lr0: 0.0001
+  batch: 16
+  int8: true
+  amp: false
+
+  # Calibration options. If calib_data is unset, the train split is used
+  # with val-mode preprocessing.
+  calib_samples: 4096
+  calib_method: max  # max | percentile | mse | entropy
+  # calib_percentile: 99.9
+  # calib_data: /path/to/calibration/images
+
+  # Optional: skip Q/DQ insertion for selected module-name fragments.
+  # exclude_patterns: ["model.23"]
+```
+
+Run it with:
+
+```bash
+python train.py --config data/train_example.yaml --mode qat --name yolo26l_qat
+```
+
+QAT-specific behavior in this repo:
+- `qat` mode requires `weights:`; it is not a from-scratch training path.
+- `int8` defaults to `true`, `amp` defaults to `false`, and `torch.compile` is disabled by default because fake-quant wrappers do not mix reliably with AMP or compilation.
+- `val_at_start` defaults to `true`, so the run records a post-calibration fake-quant baseline before the first optimizer step.
+- On multi-GPU runs, the script caps the auto batch size because QAT keeps FP32 activations plus quantizer state.
+- BatchNorm is frozen by default during QAT (`qat_freeze_bn: true`) to preserve the source checkpoint's converged statistics.
+
+Export the trained QAT checkpoint as INT8:
+
+```bash
+yolo export model=runs/<run>/weights/best.pt format=engine int8=True imgsz=640
+```
+
+The exported ONNX contains explicit Q/DQ nodes, so TensorRT can build an INT8 engine without a separate PTQ calibration step. If exporting ONNX first, start with `simplify=False` because some ONNX simplifiers can disturb Q/DQ node structure.
+
 ---
 
 ## Related repositories
 
 - [Ultralytics (upstream)](https://github.com/ultralytics/ultralytics)
-- [Ultralytics fork](https://github.com/ubonpartners/ultralytics/tree/ubon26) — required `ubon26` branch with attribute/ReID head
+- [Ultralytics fork](https://github.com/ubonpartners/ultralytics/tree/ubon26) — required `ubon26` branch with attribute/ReID head and QAT support
 - [Dataset Processor](https://github.com/ubonpartners/dataset-processor) — dataset build pipeline and `map.py` multi-set evaluation
 - [ReID adapter training](https://github.com/ubonpartners/reid) — adapter training and model fusion
 - [Synthetic ReID dataset generation](https://github.com/ubonpartners/synthetic-reid) — synthetic identity-collage generation used for ReID training
